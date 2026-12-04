@@ -7,3 +7,8 @@ xcuserdata/
 DerivedData/
 *.xcodeproj
 Package.resolved
+
+# Signing material
+*.p12
+*.p8
+*.cer

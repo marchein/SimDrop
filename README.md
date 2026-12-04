@@ -68,6 +68,12 @@ Builds on `main` and pull requests stay ad-hoc signed and need no secrets.
 
 ### Required repository secrets
 
+The easiest way: run `./scripts/setup-signing-secrets.sh` on the Mac that holds your Developer ID
+certificate. It finds the certificate and its private key in your keychain, picks up an
+`AuthKey_*.p8`, asks for the issuer ID and stores everything via `gh secret set`.
+
+Or set them by hand:
+
 | Secret | Content |
 |---|---|
 | `DEVELOPER_ID_CERT_P12` | Developer ID Application certificate + private key as `.p12`, base64-encoded (`base64 -i cert.p12 \| pbcopy`) |
