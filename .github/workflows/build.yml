@@ -13,12 +13,42 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
+    env:
+      IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v4
 
+      # Nur für Releases: Developer-ID-Zertifikat in einen temporären Schlüsselbund laden
+      - name: Import Developer ID certificate
+        if: env.IS_RELEASE == 'true'
+        env:
+          P12_BASE64: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
+          if [[ -z "$IDENTITY" ]]; then
+            echo "No 'Developer ID Application' identity found in the certificate" >&2
+            exit 1
+          fi
+          echo "Signing as: $IDENTITY"
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
       - name: Build SimDrop.app
         run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+          if [[ "$IS_RELEASE" == "true" ]]; then
             export VERSION="${GITHUB_REF_NAME#v}"
           else
             export VERSION="0.0.0"
@@ -26,7 +56,20 @@ jobs:
           export BUILD_NUMBER="$GITHUB_RUN_NUMBER"
           ./scripts/make-app.sh
 
-      - name: Zip app
+      - name: Notarize
+        if: env.IS_RELEASE == 'true'
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+          NOTARY_API_KEY: ${{ secrets.NOTARY_API_KEY }}
+        run: |
+          export NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          echo "$NOTARY_API_KEY" > "$NOTARY_KEY_PATH"
+          ./scripts/notarize.sh
+          rm "$NOTARY_KEY_PATH"
+
+      - name: Zip app (non-release builds)
+        if: env.IS_RELEASE != 'true'
         run: ditto -c -k --keepParent build/SimDrop.app build/SimDrop.zip
 
       - uses: actions/upload-artifact@v4
@@ -35,8 +78,12 @@ jobs:
           path: build/SimDrop.zip
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.IS_RELEASE == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: build/SimDrop.zip
           generate_release_notes: true
+
+      - name: Clean up keychain
+        if: always() && env.IS_RELEASE == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
