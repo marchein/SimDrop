@@ -52,33 +52,60 @@ security find-certificate -a -Z -p -c "Developer ID Application" \
       p && /END CERTIFICATE/ { exit }' > "$WORK/cert.pem"
 [[ -s "$WORK/cert.pem" ]] || { echo "Zertifikat konnte nicht gelesen werden." >&2; exit 1; }
 
-# Identitäten exportieren und den passenden privaten Schlüssel heraussuchen
+# Versuch 1: automatisch aus dem Schlüsselbund exportieren und den passenden Schlüssel heraussuchen
+auto_export() {
+    export TMP_PASS
+    TMP_PASS=$($OPENSSL rand -hex 16)
+    security export -k "$HOME/Library/Keychains/login.keychain-db" -t identities -f pkcs12 \
+        -P "$TMP_PASS" -o "$WORK/all.p12" 2>"$WORK/export.err" || return 1
+    $OPENSSL pkcs12 -in "$WORK/all.p12" -passin env:TMP_PASS -nocerts -nodes -out "$WORK/keys.pem" 2>/dev/null || return 1
+
+    awk -v dir="$WORK" '
+        /BEGIN .*PRIVATE KEY/ { n++; f = sprintf("%s/key%d.pem", dir, n) }
+        f { print > f }
+        /END .*PRIVATE KEY/ { close(f); f = "" }' "$WORK/keys.pem"
+
+    local cert_pub key=""
+    cert_pub=$($OPENSSL x509 -in "$WORK/cert.pem" -noout -pubkey)
+    for k in "$WORK"/key*.pem; do
+        [[ -e "$k" ]] || continue
+        if [[ "$($OPENSSL pkey -in "$k" -pubout 2>/dev/null)" == "$cert_pub" ]]; then key="$k"; break; fi
+    done
+    [[ -n "$key" ]] || { echo "Privater Schlüssel nicht im Export enthalten." > "$WORK/export.err"; return 1; }
+
+    # neue .p12 nur mit dieser einen Identität
+    P12_PASS=$($OPENSSL rand -base64 24)
+    export P12_PASS
+    $OPENSSL pkcs12 -export -inkey "$key" -in "$WORK/cert.pem" -name "$NAME" \
+        -out "$WORK/devid.p12" -passout env:P12_PASS
+    P12_FILE="$WORK/devid.p12"
+}
+
 echo
-echo "macOS fragt jetzt evtl. nach deinem Anmelde-/Schlüsselbund-Passwort (ggf. mehrmals – „Erlauben“)."
-export TMP_PASS P12_PASS
-TMP_PASS=$($OPENSSL rand -hex 16)
-security export -t identities -f pkcs12 -P "$TMP_PASS" -o "$WORK/all.p12"
-$OPENSSL pkcs12 -in "$WORK/all.p12" -passin env:TMP_PASS -nocerts -nodes -out "$WORK/keys.pem" 2>/dev/null
+echo "macOS fragt jetzt evtl. nach deinem Schlüsselbund-Passwort („Erlauben“)."
+if auto_export; then
+    echo "✓ Zertifikat automatisch exportiert"
+else
+    echo "Automatischer Export ging nicht: $(cat "$WORK/export.err" 2>/dev/null)"
+    echo
+    echo "Bitte einmal von Hand exportieren:"
+    echo "  1. Schlüsselbundverwaltung öffnen → links „Anmeldung“ → oben „Meine Zertifikate“"
+    echo "  2. Rechtsklick auf „${NAME}“ → „… exportieren“"
+    echo "  3. Format „Persönlicher Informationsaustausch (.p12)“, Passwort vergeben, speichern"
+    echo
+    read -rp "Pfad zur .p12 (Datei einfach ins Terminal ziehen): " P12_FILE
+    # Drag & Drop liefert ggf. Anführungszeichen, \-escapte Leerzeichen und ein Leerzeichen am Ende
+    P12_FILE=$(printf '%s' "$P12_FILE" | sed -e 's/[[:space:]]*$//' -e "s/^'//; s/'$//" -e 's/\\ / /g')
+    P12_FILE="${P12_FILE/#\~/$HOME}"
+    [[ -f "$P12_FILE" ]] || { echo "Datei nicht gefunden: $P12_FILE" >&2; exit 1; }
+    read -rsp "Passwort der .p12: " P12_PASS; echo
+    export P12_PASS
+    if ! $OPENSSL pkcs12 -in "$P12_FILE" -passin env:P12_PASS -noout 2>/dev/null; then
+        echo "Hinweis: Die .p12 ließ sich lokal nicht prüfen (falsches Passwort oder neueres Format). Ich lade sie trotzdem hoch."
+    fi
+fi
 
-awk -v dir="$WORK" '
-    /BEGIN .*PRIVATE KEY/ { n++; f = sprintf("%s/key%d.pem", dir, n) }
-    f { print > f }
-    /END .*PRIVATE KEY/ { close(f); f = "" }' "$WORK/keys.pem"
-
-CERT_PUB=$($OPENSSL x509 -in "$WORK/cert.pem" -noout -pubkey)
-KEY=""
-for k in "$WORK"/key*.pem; do
-    [[ -e "$k" ]] || continue
-    if [[ "$($OPENSSL pkey -in "$k" -pubout 2>/dev/null)" == "$CERT_PUB" ]]; then KEY="$k"; break; fi
-done
-[[ -n "$KEY" ]] || { echo "Privater Schlüssel zum Zertifikat nicht gefunden (liegt er auf einem anderen Mac?)." >&2; exit 1; }
-
-# neue .p12 nur mit dieser einen Identität
-P12_PASS=$($OPENSSL rand -base64 24)
-$OPENSSL pkcs12 -export -inkey "$KEY" -in "$WORK/cert.pem" -name "$NAME" \
-    -out "$WORK/devid.p12" -passout env:P12_PASS
-
-base64 -i "$WORK/devid.p12" | gh secret set DEVELOPER_ID_CERT_P12 --repo "$REPO"
+base64 -i "$P12_FILE" | gh secret set DEVELOPER_ID_CERT_P12 --repo "$REPO"
 printf '%s' "$P12_PASS"     | gh secret set DEVELOPER_ID_CERT_PASSWORD --repo "$REPO"
 echo "✓ Zertifikat-Secrets gesetzt"
 
