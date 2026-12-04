@@ -1,0 +1,42 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build SimDrop.app
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            export VERSION="${GITHUB_REF_NAME#v}"
+          else
+            export VERSION="0.0.0"
+          fi
+          export BUILD_NUMBER="$GITHUB_RUN_NUMBER"
+          ./scripts/make-app.sh
+
+      - name: Zip app
+        run: ditto -c -k --keepParent build/SimDrop.app build/SimDrop.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimDrop
+          path: build/SimDrop.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/SimDrop.zip
+          generate_release_notes: true
